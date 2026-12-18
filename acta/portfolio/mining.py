@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from acta.client import GitHubAPIError, GitHubClient
-from . import candidates, semantics
+from . import candidates, semantics, sequences
 from .experience_analysis import infer_candidate
 from .workspace import Portfolio, _current
 
@@ -69,6 +69,7 @@ def scan(p: Portfolio, projects: list[str], limit: int, model: Path | None = Non
     stats = Counter(projects=len(sources), scanned=0, failed=0, unmatched=0, rejected=0, truncated=0,
                     skipped=0, associated=0, association_failed=0, model_failed=0, empty_projects=0)
     for project, commits, pulls in sources:
+        changes = []
         if not commits:
             stats["empty_projects"] += 1
         for _, sha, eid in commits:
@@ -90,7 +91,8 @@ def scan(p: Portfolio, projects: list[str], limit: int, model: Path | None = Non
             if len(files) == 100 or any(not f.get("patch") for f in files):
                 stats["truncated"] += 1
             matches = [(m, "rules") for m in semantics.extract(files)]
-            if not matches and not model:
+            change = sequences.step(data, eid, [m for m, _ in matches])
+            if not matches and not model and not change:
                 stats["unmatched"] += 1
                 continue
             try:
@@ -100,6 +102,9 @@ def scan(p: Portfolio, projects: list[str], limit: int, model: Path | None = Non
                 pr = None
             if pr:
                 stats["associated"] += 1
+            if change:
+                change["pr"] = pr["id"] if pr else None
+                changes.append(change)
             if model:
                 try:
                     suggestion = infer_candidate(files, data["commit"]["message"],
@@ -119,4 +124,16 @@ def scan(p: Portfolio, projects: list[str], limit: int, model: Path | None = Non
                     stats["rejected"] += 1
                 else:
                     rows.append(row)
+        for row in sequences.extract(project["id"], changes):
+            try:
+                candidates.validate_state(state, row)
+            except ValueError:
+                stats["rejected"] += 1
+            else:
+                rows.append(row)
+    linked = {step["evidence_id"] for row in rows for step in row.get("steps", [])}
+    singles = {row["evidence_ids"][0] for row in rows if "steps" not in row}
+    stats.update(sequences=sum("steps" in r for r in rows), linked_commits=len(linked),
+                 covered_commits=len(linked | singles))
+    stats["uncovered"] = stats["scanned"] - stats["covered_commits"]
     return {**stats, "candidate_ids": candidates.save(p, rows, revision)}

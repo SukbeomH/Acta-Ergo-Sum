@@ -37,6 +37,22 @@ def suggestions(ctx: typer.Context, grouped: bool = typer.Option(False, "--group
 
 @app.command()
 @safe
+def codex(ctx: typer.Context, review: Path | None = typer.Option(None, "--apply", exists=True, dir_okay=False)):
+    """Print a sanitized packet for this Codex session or import its reviewed JSON."""
+    from . import codex_review
+    p = opened(ctx)
+    if review is None:
+        show(codex_review.packet(p))
+        return
+    try:
+        data = json.loads(review.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError("Cannot read Codex review JSON") from None
+    show({"candidate_ids": codex_review.apply_review(p, data)})
+
+
+@app.command()
+@safe
 def trace(ctx: typer.Context, candidate_id: str):
     """Local review only. Includes private commit and pull request links."""
     show(candidates.details(opened(ctx), candidate_id))

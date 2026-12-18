@@ -13,9 +13,42 @@ _TEXT = ("title", "problem", "solution", "skills", "validation")
 _FIELDS = {*_TEXT, "kind", "origin", "project_id", "evidence_ids", "file_indices", "test_indices"}
 
 
+def _check_indices(row):
+    for name in ("file_indices", "test_indices"):
+        indices = row[name]
+        if not isinstance(indices, list) or any(type(i) is not int or i < 0 for i in indices):
+            raise ValueError("Expected nonnegative file indices")
+
+
+def _check_steps(row):
+    steps = row["steps"]
+    if not isinstance(steps, list) or not 2 <= len(steps) <= 100:
+        raise ValueError("Expected two to a hundred ordered commits")
+    for index, step in enumerate(steps):
+        if (not isinstance(step, dict) or step.keys() != {"evidence_id", "file_indices", "test_indices"}
+                or step["evidence_id"] != row["evidence_ids"][index]):
+            raise ValueError("Each step must match its commit")
+        _check_indices(step)
+        if not step["file_indices"] and not step["test_indices"]:
+            raise ValueError("Provide supporting changes for each step")
+    for name in ("file_indices", "test_indices"):
+        if row[name] != sorted({i for step in steps for i in step[name]}):
+            raise ValueError("Inconsistent step indices")
+
+
 def validate_state(state: dict, row: dict) -> None:
     """The collector resolves PR membership via the commit's associated PRs."""
-    if not isinstance(row, dict) or row.keys() != _FIELDS:
+    if not isinstance(row, dict):
+        raise ValueError("Expected a candidate")
+    kind, origin = row.get("kind"), row.get("origin")
+    if (not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", kind)
+            or origin not in ("rules", "local_model", "sequence", "codex")
+            or (origin == "codex") != kind.startswith("codex_")
+            or (origin == "sequence") != (kind == "sequence")):
+        raise ValueError("Invalid analysis origin or category")
+    sequence = kind in ("sequence", "codex_sequence")
+    fields = _FIELDS | {"steps"} if sequence else _FIELDS
+    if row.keys() != fields:
         raise ValueError("Unexpected candidate fields")
     pid = row["project_id"]
     project = state["projects"].get(pid) if isinstance(pid, str) else None
@@ -23,21 +56,21 @@ def validate_state(state: dict, row: dict) -> None:
             or project["visibility"] not in ("private", "public")):
         raise ValueError("Select a verified repository first")
     ids = row["evidence_ids"]
-    if not isinstance(ids, list) or len(ids) not in (1, 2):
-        raise ValueError("Expected one commit and optionally one associated pull request")
-    for key, kind in zip(ids, ("commit", "pull_request")):
+    if not isinstance(ids, list) or not all(isinstance(k, str) for k in ids) or len(ids) != len(set(ids)):
+        raise ValueError("Expected distinct evidence IDs")
+    count = len(row["steps"]) if sequence and isinstance(row["steps"], list) else 1
+    if len(ids) not in (count, count + 1):
+        raise ValueError("Expected commits and optionally one associated pull request")
+    if sequence:
+        _check_steps(row)
+    for index, key in enumerate(ids):
+        kind = "commit" if index < count else "pull_request"
         e = state["evidence"].get(key) if isinstance(key, str) else None
         if (not e or e["project_id"] != pid or e["kind"] != kind or e["provisional"]
                 or e["visibility"] != project["visibility"] or not e["last_observed_at"]
                 or e["availability"] != "available" or e.get("last_attempt", {}).get("outcome") == "failed"):
             raise ValueError("Check the selected repository and current evidence")
-    if (row["origin"] not in ("rules", "local_model") or not isinstance(row["kind"], str)
-            or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", row["kind"])):
-        raise ValueError("Invalid analysis origin or category")
-    for name in ("file_indices", "test_indices"):
-        indices = row[name]
-        if not isinstance(indices, list) or any(type(i) is not int or i < 0 for i in indices):
-            raise ValueError("Expected nonnegative file indices")
+    _check_indices(row)
     if not row["file_indices"]:
         raise ValueError("Provide the supporting file indices")
     if row["validation"] and not row["test_indices"]:
@@ -61,7 +94,8 @@ def save(p: Portfolio, rows: list[dict], revision: int) -> list[str]:
         keys = []
         for row in rows:
             validate_state(state, row)
-            key = "cand_" + digest([row["evidence_ids"][0], row["kind"]])[:32]
+            commits = [step["evidence_id"] for step in row["steps"]] if "steps" in row else row["evidence_ids"][0]
+            key = "cand_" + digest([commits, row["kind"]])[:32]
             state.setdefault("candidates", {})[key] = {"row": row, "stamp": _stamp(state, row)}
             if key not in keys:
                 keys.append(key)
@@ -82,9 +116,10 @@ def _summary(state, key):
     if not _current_source(state, item):
         return {"id": key, "state": "needs_review"}
     row = item["row"]
+    steps = row.get("steps", [row])
     return {"id": key, "state": "candidate", "origin": row["origin"],
-            **{k: row[k] for k in _TEXT}, "file_count": len(row["file_indices"]),
-            "test_count": len(row["test_indices"]), "evidence_count": len(row["evidence_ids"])}
+            **{k: row[k] for k in _TEXT}, "file_count": sum(len(step["file_indices"]) for step in steps),
+            "test_count": sum(len(step["test_indices"]) for step in steps), "evidence_count": len(row["evidence_ids"])}
 
 
 def list_candidates(p: Portfolio) -> list[dict]:
@@ -99,6 +134,7 @@ def details(p: Portfolio, key: str) -> dict:
     evidence = [{k: state["evidence"][eid][k] for k in ("id", "kind", "locator")}
                 for eid in row["evidence_ids"]]
     return {**_summary(state, key), "revision": revision, "evidence": evidence,
+            **({"steps": row["steps"]} if "steps" in row else {}),
             **{k: row[k] for k in ("project_id", "kind", "evidence_ids", "file_indices", "test_indices")}}
 
 

@@ -93,3 +93,39 @@ def test_model_rejection_preserves_rules(source):
         stats = scan(p, ids, 1, p.path / "local.gguf", client=Client())
     assert stats["model_failed"] == 2 and len(stats["candidate_ids"]) == 2
     assert "private data" not in str(stats)
+
+
+def test_scan_connects_unmatched_changes_and_keeps_trace_local(tmp_path):
+    name = "Acme/NightVault"
+    items = [project("REPO_1", name, "private"), resource("PR_1", "REPO_1", name, "private PR", "private")]
+    for i in (1, 2):
+        sha = str(i) * 40
+        item = resource(f"commit:github:REPO_1:{sha}", "REPO_1", name, visibility="private")
+        item.update(kind="commit", locator=f"https://github.com/{name}/commit/{sha}",
+                    fields={"message": "validate", "date": f"2026-01-0{i}"})
+        items.append(item)
+    p = Portfolio.create(tmp_path / "p", source=tmp_path / "source", snapshot=snapshot(tmp_path, items))
+    pid = p.projects()[0]["id"]
+    p.select(pid, "local", "private", p.revision)
+
+    class History(Client):
+        def rest(self, path, **kwargs):
+            data = super().rest(path, **kwargs)
+            if path == "/user" or path.endswith("/pulls"):
+                return data
+            n = int(data["sha"][0])
+            data["parents"] = [{"sha": str(n - 1) * 40}]
+            data["commit"] = {"message": "validate NightVault",
+                              "committer": {"date": f"2026-01-0{n}T00:00:00Z"}}
+            code = "if x != y:" if n == 1 else "if len(x) == size:"
+            data["files"][0]["patch"] = "@@ -1 +1 @@\n+" + code
+            return data
+
+    result = scan(p, [pid], 2, client=History())
+    assert result["sequences"] == 1 and result["uncovered"] == 0 and result["covered_commits"] == 2
+    key, = result["candidate_ids"]
+    trace = candidates.details(p, key)
+    assert [item["kind"] for item in trace["evidence"]] == ["commit", "commit", "pull_request"]
+    assert "비교" in trace["solution"] and "길이" in trace["solution"]
+    assert "confidential" not in json.dumps(p.store.read())
+    assert "NightVault" not in json.dumps(candidates.list_candidates(p))
