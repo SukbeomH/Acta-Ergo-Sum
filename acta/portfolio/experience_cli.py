@@ -37,6 +37,16 @@ def suggestions(ctx: typer.Context, grouped: bool = typer.Option(False, "--group
 
 @app.command()
 @safe
+def shortlist(ctx: typer.Context, limit: int | None = typer.Option(None, "--limit", min=1),
+              skill: str | None = typer.Option(None, "--skill"),
+              include_reviewed: bool = typer.Option(False, "--include-reviewed")):
+    """Rank one representative per similar problem and solution for private review."""
+    from .shortlist import shortlist as rank
+    show(rank(opened(ctx), limit=limit, skill=skill, include_reviewed=include_reviewed))
+
+
+@app.command()
+@safe
 def gaps(ctx: typer.Context):
     """Explain uncovered commits before the extra rules in the latest scan."""
     show(discovery.report(opened(ctx), gaps=True))

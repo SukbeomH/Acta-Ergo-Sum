@@ -35,6 +35,7 @@ def snapshot(state, observations, baseline, covered):
             continue
         pending[token_hex(12)] = dict(info, stamp=candidates._stamp(state, info))
     return dict(scanned=len(observations), baseline=len(baseline), rules=len(covered),
+                partial_commits={eid: info["partial"] for eid, info in observations.items()},
                 gaps=dict(reasons), paired=paired, partial=partial, pending=pending)
 
 

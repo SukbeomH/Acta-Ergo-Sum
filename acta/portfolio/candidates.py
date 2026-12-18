@@ -99,7 +99,8 @@ def save(p: Portfolio, rows: list[dict], revision: int, *, scan=None) -> list[st
     """Replace only generated suggestions. Keep independently edited claims intact."""
     def action(state):
         if scan is not None:
-            state["latest_scan"] = scan
+            state.setdefault("partial_commits", {}).update(scan.get("partial_commits", {}))
+            state["latest_scan"] = {k: v for k, v in scan.items() if k != "partial_commits"}
         keys = []
         for row in rows:
             validate_state(state, row)
