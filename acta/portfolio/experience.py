@@ -89,6 +89,9 @@ def create(p: Portfolio, claim_id: str, expected_revision: int) -> str:
             raise ValueError("; ".join(errors))
         identities = _identities(state, claim)
         content = generalize(_current(claim)["payload"], identities + sorted(_other_private_names(state, claim["project_id"])))
+        if claim.get("candidate"):
+            from .candidates import promoted_fields
+            content.update(promoted_fields(state, claim_id))
         key = identifier("exp")
         item = {"id": key, "claim_id": claim_id, "history": [], "identities": identities, "confirmations": []}
         _append(item, _content(content), "xr")

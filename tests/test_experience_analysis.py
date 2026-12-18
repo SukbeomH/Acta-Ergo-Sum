@@ -77,3 +77,69 @@ def test_model_errors_never_echo_private_material(tmp_path, monkeypatch, respons
     with pytest.raises(ValueError) as exc:
         analyze({}, None, model)
     assert "NO_ECHO" not in str(exc.value)
+
+
+_CHANGES = [
+    {"filename": "secret/README.md", "patch": DIFF},
+    {"filename": "internal/private.py", "patch": "@@ -1 +1 @@\n-old_call()\n+new_call()"},
+    {"filename": "tests/test_private.py", "patch": "@@ -0,0 +1 @@\n+assert result == expected"},
+]
+_RESPONSE = {
+    "title": "실패 시 대체 처리", "problem": "조회 오류", "solution": "원래 요청을 유지합니다.",
+    "skills": "예외 처리", "citations": [
+        {"index": 1, "before": "old_call()", "after": "new_call()"},
+        {"index": 2, "before": "", "after": "assert result == expected"},
+    ],
+}
+
+
+def test_local_candidate_subprocess_with_citations(tmp_path, monkeypatch):
+    import sys
+    from acta.portfolio.experience_analysis import infer_candidate
+
+    model = tmp_path / "local.gguf"
+    model.write_bytes(b"GGUF")
+    command = tmp_path / "llama-cli"
+    command.write_text(f"""#!{sys.executable}
+import json, sys, os
+from pathlib import Path
+assert "--offline" in sys.argv and os.environ["HF_HUB_OFFLINE"] == "1"
+assert not os.environ.get("PRIVATE_TOKEN")
+text = Path(sys.argv[sys.argv.index("-f")+1]).read_text()
+assert "internal/private.py" not in text and "ignored" not in text
+data = json.loads(text.splitlines()[-1])
+assert data["changes"]["1"]["before"] == ["old_call()"]
+assert data["changes"]["2"]["test"]
+assert data["pr"] == {{"title":"change", "body":"scenario"}}
+assert data["message"] == "reason"
+print(json.dumps({_RESPONSE!r}))
+""")
+    command.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PRIVATE_TOKEN", "NO_ECHO")
+    candidate = infer_candidate(_CHANGES, "reason", {"title":"change", "body":"scenario", "url":"ignored"}, model)
+    assert candidate["file_indices"] == [1] and candidate["test_indices"] == [2]
+    assert "테스트" in candidate["validation"] and "통과" not in candidate["validation"]
+    for private in ("citations", "old_call", "new_call", "private.py", "scenario"):
+        assert private not in str(candidate)
+
+
+@pytest.mark.parametrize("invalid", [
+    {"index": True}, {"index": 0}, {"index": 99}, {"before": ""}, {"after": "old_call()"},
+    {"after": "new_call"}, {"before": "other_call()"}, {"after": "assert result == expected"},
+])
+def test_local_candidate_rejects_unverifiable_quotes(monkeypatch, invalid):
+    from acta.portfolio import experience_analysis as analysis
+    response = _RESPONSE | {"citations": [_RESPONSE["citations"][0] | invalid]}
+    monkeypatch.setattr(analysis, "_infer", lambda *args: response)
+    assert analysis.infer_candidate(_CHANGES, "", None, Path("")) is None
+
+
+def test_local_candidate_needs_code_changes_and_no_private_fields(monkeypatch):
+    from acta.portfolio import experience_analysis as analysis
+    monkeypatch.setattr(analysis, "_infer", lambda *args: pytest.fail("test-only input"))
+    assert analysis.infer_candidate(_CHANGES[2:], "", None, Path("")) is None
+    for item in (None, {"source": "private"}, _RESPONSE | {"title": "private/path"},
+                 _RESPONSE | {"citations": _RESPONSE["citations"][1:]}):
+        monkeypatch.setattr(analysis, "_infer", lambda *args: item)
+        assert analysis.infer_candidate(_CHANGES, "", None, Path("")) is None

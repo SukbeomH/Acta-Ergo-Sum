@@ -121,6 +121,47 @@ uv run acta portfolio experience export EXP_ID --output ./portfolio_exports/stor
 원본 확인이 실패하면 해당 근거를 다시 조회한 뒤 내보내세요.
 내보내기는 기존 파일을 덮어쓰지 않습니다. 이전에 만든 파일은 자동으로 회수되지 않습니다.
 
+### 여러 비공개 저장소에서 경험 후보 찾기
+
+수집할 때 `--repo`를 저장소별로 반복합니다. `portfolio projects`에서 ID를 확인하고 분석할 프로젝트만 선택하세요.
+이미 선택한 프로젝트의 공개 설정은 그대로 유지해도 됩니다. 아래 예시는 새로 선택하는 경우입니다.
+
+```bash
+uv run acta portfolio select PROJECT_A --reason "기여 검토" --disclosure private
+uv run acta portfolio select PROJECT_B --reason "기여 검토" --disclosure private
+uv run acta portfolio experience scan --project PROJECT_A --project PROJECT_B --limit 10
+uv run acta portfolio experience candidates
+uv run acta portfolio experience candidates --grouped
+```
+
+분석 범위는 명시한 프로젝트마다 수집된 최근 커밋을 기본 10건, 최대 100건까지입니다.
+GitHub에 로그인한 계정이 수집 계정과 일치해야 합니다. 커밋 작성자를 다시 확인하고 병합 커밋은 건너뜁니다.
+각 커밋의 첫 100개 파일에서 GitHub가 제공한 변경분을 읽습니다. 변경분이 없거나 파일 목록이 잘렸을 수 있는 경우 `truncated`에 집계합니다.
+
+| 단계 | 동작 |
+|---|---|
+| 변경 해석 | Python의 기본값 선택, 예외 처리, 조건부 번역, 자바스크립트의 선택적 접근, Go의 잠금과 시간 제한 등 지원하는 패턴을 찾습니다. |
+| 근거 연결 | GitHub가 연결한 PR 중 같은 저장소에서 본인이 작성하고 수집한 PR 하나와 관련 테스트 변경을 찾습니다. 테스트 통과 여부는 판단하지 않습니다. |
+| 선택적 모델 분석 | `scan`에 `--model ./model.gguf`를 추가하면 로컬 모델에 커밋 메시지, 연결된 PR 제목과 본문, 변경 전후 코드 일부를 제공합니다. 모델이 인용한 변경 행이 입력과 일치하는지 확인합니다. |
+| 저장 | 원본 diff와 모델 인용문은 저장하지 않습니다. 후보는 기여 근거의 버전과 연결되고, 같은 커밋과 유형을 다시 분석하면 후보만 갱신됩니다. |
+
+`unmatched`는 해석할 패턴을 찾지 못한 커밋 수입니다. `rejected`는 식별 정보나 근거 검사에서 보류한 후보 수입니다.
+GitHub 요청 또는 로컬 모델 실행이 일부 실패하면 성공한 후보를 저장하고 종료 코드 1을 반환합니다.
+공통 역량은 서로 다른 프로젝트에 같은 역량 태그가 있을 때만 표시합니다.
+
+```bash
+# trace는 비공개 링크를 포함합니다. 로컬에서만 확인하세요.
+uv run acta portfolio experience trace CANDIDATE_ID
+uv run acta portfolio experience adopt CANDIDATE_ID --role "직접 맡은 역할" --scope individual
+uv run acta portfolio claim review CLAIM_ID
+uv run acta portfolio experience create --claim CLAIM_ID
+```
+
+`trace`의 파일 번호는 GitHub 커밋 응답에서 0부터 셉니다. 팀 성과라면 `--scope team`으로 지정하세요.
+후보는 원인과 해결 방법에 대한 제안입니다. 변경의 주된 목적과 부수적인 수정이 다를 수 있습니다.
+기여 내용을 대조하고 필요한 경우 `claim edit --project PROJECT_ID --claim CLAIM_ID`로 수정하세요.
+기여 확인 후에도 경험 초안은 별도의 공개 검토를 거쳐야 합니다.
+
 ### 선택한 변경분 분석과 문장 다듬기
 
 ```bash

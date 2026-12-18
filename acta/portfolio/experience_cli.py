@@ -7,10 +7,48 @@ import re
 import typer
 
 from . import experience
+from . import candidates
 from .cli import opened, safe, save_edit, show
 from .experience_formats import format_experiences
 
 app = typer.Typer(no_args_is_help=True, help="Generalize private contributions into reviewed technical experiences.")
+
+
+@app.command()
+@safe
+def scan(ctx: typer.Context, project: list[str] = typer.Option(..., "--project"),
+         limit: int = typer.Option(10, min=1, max=100),
+         model: Path | None = typer.Option(None, "--model", exists=True, dir_okay=False)):
+    """Analyze recent authored changes in explicitly selected private projects."""
+    from .mining import scan as scan_projects
+    result = scan_projects(opened(ctx), project, limit, model)
+    show(result)
+    if result["failed"] or result["model_failed"] or result["association_failed"]:
+        raise typer.Exit(1)
+
+
+@app.command("candidates")
+@safe
+def suggestions(ctx: typer.Context, grouped: bool = typer.Option(False, "--grouped")):
+    """List unconfirmed suggestions or common skills across projects."""
+    p = opened(ctx)
+    show(candidates.groups(p) if grouped else candidates.list_candidates(p))
+
+
+@app.command()
+@safe
+def trace(ctx: typer.Context, candidate_id: str):
+    """Local review only. Includes private commit and pull request links."""
+    show(candidates.details(opened(ctx), candidate_id))
+
+
+@app.command()
+@safe
+def adopt(ctx: typer.Context, candidate_id: str, role: str = typer.Option(..., "--role"),
+          scope: str = typer.Option(..., "--scope")):
+    """Create an unconfirmed private claim with your own role and individual/team scope."""
+    p = opened(ctx)
+    typer.echo(candidates.promote(p, candidate_id, role, scope, p.revision))
 
 
 @app.command()
