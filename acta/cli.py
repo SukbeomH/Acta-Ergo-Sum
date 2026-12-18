@@ -30,6 +30,7 @@ from acta.extractors import (
 )
 from acta.writers import generate_metadata, generate_summary, generate_timeline
 from acta.portfolio.cli import app as portfolio_app
+from acta.portfolio import applications, experience_cli
 
 app = typer.Typer(
     name="acta",
@@ -37,6 +38,8 @@ app = typer.Typer(
     add_completion=False,
 )
 
+portfolio_app.add_typer(applications.app, name="application")
+portfolio_app.add_typer(experience_cli.app, name="experience")
 app.add_typer(portfolio_app, name="portfolio")
 
 SUBDIRS = [
@@ -89,9 +92,24 @@ def run(
     skip_issues: bool = typer.Option(False, "--skip-issues", help="Skip issue extraction."),
     skip_reviews: bool = typer.Option(False, "--skip-reviews", help="Skip code review extraction."),
     since_last_run: bool = typer.Option(False, "--since-last-run", help="Only collect data since the last run."),
+    repo: list[str] = typer.Option([], "--repo", help="Collect only these OWNER/NAME repositories (repeatable)."),
 ) -> None:
     """Collect GitHub activity and write to a markdown knowledge base."""
     base = Path(output)
+    if repo:
+        if since_last_run:
+            raise typer.BadParameter("Selected collection rechecks --days; omit --since-last-run")
+        from acta.selected import collect_selected
+        try:
+            result = collect_selected(base, repo, years * 365 if years else months * 30 if months else days,
+                                      skip_commits=skip_commits, skip_prs=skip_prs, skip_readmes=skip_readmes)
+        except (GitHubAPIError, OSError, ValueError) as exc:
+            typer.echo(f"Collection failed: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        if result['failures']:
+            raise typer.Exit(1)
+        return
     started_at = datetime.now(timezone.utc)
     total_days = years * 365 if years else months * 30 if months else days
     if total_days <= 0:
@@ -102,6 +120,8 @@ def run(
         previous = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
         if not isinstance(previous, dict):
             raise ValueError("Expected a metadata object.")
+        if previous.get("selected_repositories"):
+            raise ValueError("This output has a selected scope; repeat --repo or choose another output directory.")
         previous_since = previous.get("collection_since")
         if not previous_since and previous.get("generated_at"):
             previous_since = (datetime.fromisoformat(previous["generated_at"].replace("Z", "+00:00"))

@@ -63,3 +63,12 @@ def test_installed_portfolio_manual_round_trip(tmp_path):
     run("refresh")
     run("backup", "--output", str(tmp_path / "backup.sqlite3"))
     assert (tmp_path / "backup.sqlite3").stat().st_size > 0
+    exp = run("experience", "create", "--claim", claim)
+    run("experience", "export", exp, "--output", str(tmp_path / "release"), success=False)
+    result = subprocess.run([which("acta"), "portfolio", "--workspace", str(workspace),
+                             "experience", "review", exp], cwd=tmp_path, capture_output=True,
+                            text=True, input="y\ny\n", timeout=30)
+    assert result.returncode == 0, result.stderr
+    published = Path(run("experience", "export", exp, "--output", str(tmp_path / "release")))
+    assert published.read_text().strip() == run("experience", "preview", exp)
+    assert "Manual project" not in published.read_text()

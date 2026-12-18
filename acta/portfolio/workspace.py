@@ -8,6 +8,8 @@ import os
 import re
 import tempfile
 import uuid
+import unicodedata
+from decimal import Decimal
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,7 +61,7 @@ def _text(value: object, name: str, *, empty: bool = False) -> str:
 
 
 def _disclosure(value: object) -> str:
-    if value not in DISCLOSURES:
+    if not isinstance(value, str) or value not in DISCLOSURES:
         raise ValueError("Disclosure must be public, private or needs_review")
     return value
 
@@ -87,6 +89,26 @@ def _claim_stamp(state: dict, claim: dict) -> str:
                    "evidence": {key: _evidence_stamp(state["evidence"][key]) for key in payload["evidence_ids"]}})
 
 
+def _measurements(text: str) -> set[tuple[Decimal, str]]:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    return {(Decimal(value), unit) for value, unit in re.findall(
+        r"([+-]?\d+(?:\.\d+)?)\s*(%|ms(?![a-z])|초|배|퍼센트|밀리초)", normalized)}
+
+
+def _supported(payload: dict) -> set[tuple[Decimal, str]]:
+    return {(Decimal(str(m[field])), m["unit"].strip().casefold())
+            for m in payload["metrics"] for field in ("value", "baseline")
+            if m.get(field) is not None and isinstance(m.get("unit"), str)}
+
+
+def _check_block_measurements(state: dict, block: dict) -> bool:
+    missing = _measurements(block["text"])
+    for binding in block["bindings"]:
+        claim = state["claims"][binding["claim_id"]]
+        missing -= _supported(_current(claim)["payload"])
+    return not missing
+
+
 def _claim_errors(state: dict, claim: dict) -> list[str]:
     payload = _current(claim)["payload"]
     errors = []
@@ -97,18 +119,19 @@ def _claim_errors(state: dict, claim: dict) -> list[str]:
     if not payload["statement"].strip():
         errors.append("A contribution statement is required")
     # This is a review gate, not automatic semantic fact verification.
-    quantitative_text = re.search(r"\d+(?:\.\d+)?\s*(?:%|ms\b|초\b|배\b)", payload["statement"])
-    if payload["result_kind"] == "measured" or quantitative_text:
-        metrics = payload["metrics"]
-        if not metrics:
-            errors.append("Measurement evidence and method are required")
-        for metric in metrics:
-            if not all(metric.get(k) not in (None, "", []) for k in ("value", "unit", "period", "method", "evidence_ids")):
-                errors.append("Measurement requires value, unit, period, method and evidence IDs")
-            elif not set(metric["evidence_ids"]).issubset(payload["evidence_ids"]):
-                errors.append("Measurement evidence must be linked to this claim")
-            if metric.get("comparison") and not all(metric.get(k) not in (None, "") for k in ("baseline", "conditions")):
-                errors.append("Measurement comparison requires a baseline and conditions")
+    measurements = _measurements(payload["statement"]) | _measurements(payload["result"])
+    metrics = payload["metrics"]
+    if (payload["result_kind"] == "measured" and not metrics) or measurements - _supported(payload):
+        errors.append("Measurement evidence matching each value and unit is required")
+    for metric in metrics:
+        if (metric.get("value") is None or not metric.get("evidence_ids")
+                or not all(isinstance(metric.get(k), str) and metric[k].strip() for k in ("unit", "period", "method"))):
+            errors.append("Measurement requires value, unit, period, method and evidence IDs")
+        elif not set(metric["evidence_ids"]).issubset(payload["evidence_ids"]):
+            errors.append("Measurement evidence must be linked to this claim")
+        if metric.get("comparison") and (metric.get("baseline") is None or not isinstance(metric.get("conditions"), str)
+                                         or not metric["conditions"].strip()):
+            errors.append("Measurement comparison requires a baseline and conditions")
     return errors
 
 
@@ -118,7 +141,7 @@ def _claim_state(state: dict, claim: dict) -> str:
     confirmation = claim.get("confirmation")
     if not confirmation:
         return "draft"
-    return "confirmed" if confirmation["digest"] == _claim_stamp(state, claim) else "needs_review"
+    return "confirmed" if confirmation["digest"] == _claim_stamp(state, claim) and not _claim_errors(state, claim) else "needs_review"
 
 
 def _project_stamp(project: dict) -> str:
@@ -141,6 +164,8 @@ def _draft_stamp(state: dict, draft: dict) -> str:
 def _draft_errors(state: dict, draft: dict) -> list[str]:
     errors = []
     for block in _current(draft)["payload"]["blocks"]:
+        if not _check_block_measurements(state, block):
+            errors.append(f"Block {block['id']} needs matching measurement evidence")
         if not block["text"].strip() or not block["bindings"]:
             errors.append(f"Block {block['id']} needs text and claim links")
         for binding in block["bindings"]:
@@ -406,19 +431,19 @@ class Portfolio:
         if not isinstance(document, dict):
             raise ValueError("Claim must be a JSON object")
         scope = document.get("scope", "unknown")
-        if scope not in {"individual", "team", "unknown"}:
+        if scope not in ("individual", "team", "unknown"):
             raise ValueError("Invalid contribution scope")
         payload = {k: _text(document.get(k, ""), k, empty=True) for k in ("role", "problem", "action", "result", "statement")}
         payload.update(scope=scope, disclosure=_disclosure(document.get("disclosure", "needs_review")),
                        evidence_ids=document.get("evidence_ids", []), metrics=document.get("metrics", []), result_kind=document.get("result_kind", "qualitative"))
-        if payload["result_kind"] not in {"qualitative", "measured"} or not isinstance(payload["evidence_ids"], list) or not all(isinstance(k, str) for k in payload["evidence_ids"]):
+        if payload["result_kind"] not in ("qualitative", "measured") or not isinstance(payload["evidence_ids"], list) or not all(isinstance(k, str) for k in payload["evidence_ids"]):
             raise ValueError("Invalid evidence IDs or result kind")
         if not isinstance(payload["metrics"], list) or not all(isinstance(m, dict) for m in payload["metrics"]):
             raise ValueError("Metrics must be a list of objects")
         for metric in payload["metrics"]:
             for field in ("value", "baseline"):
                 value = metric.get(field)
-                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)):
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or (isinstance(value, float) and not math.isfinite(value))):
                     raise ValueError("Measurement values must be finite numbers")
             if "evidence_ids" in metric and (not isinstance(metric["evidence_ids"], list) or not all(isinstance(key, str) for key in metric["evidence_ids"])):
                 raise ValueError("Measurement evidence IDs must be a list of strings")
@@ -485,13 +510,25 @@ class Portfolio:
         state = self.store.read()[1]
         return [{"claim_id": c["id"], "project_id": c["project_id"], "state": _claim_state(state, c)} for c in state["claims"].values()]
 
-    def create_draft(self, project_id: str, expected_revision: int) -> str:
+    def create_draft(self, project_id: str, expected_revision: int, *, unreviewed: bool = False, claim_ids: list[str] | None = None) -> str:
         def action(state):
             if not state["projects"][project_id]["selected"]:
                 raise ValueError("Select the project first")
             claims = [c for c in state["claims"].values() if c["project_id"] == project_id and _claim_state(state, c) == "confirmed"]
+            if claim_ids is not None or unreviewed:
+                keys = claim_ids if claim_ids is not None else [c['id'] for c in state['claims'].values() if c['project_id'] == project_id and not c.get('rejected')]
+                claims = []
+                for key in dict.fromkeys(keys):
+                    claim = state['claims'].get(key)
+                    if not claim or claim['project_id'] != project_id or claim.get('rejected'):
+                        raise ValueError("Claims must exist, belong to this project and not be rejected")
+                    if not unreviewed and _claim_state(state, claim) != 'confirmed':
+                        raise ValueError("Use --unreviewed to draft with unconfirmed claims")
+                    if not _current(claim)['payload']['statement'].strip():
+                        raise ValueError("A contribution statement is required")
+                    claims.append(claim)
             if not claims:
-                raise ValueError("No confirmed claims for this project")
+                raise ValueError("No eligible claims for this project")
             key = identifier("d")
             draft = {"id": key, "project_id": project_id, "history": [], "confirmation": None}
             blocks = [{"id": identifier("b"), "text": _current(c)["payload"]["statement"], "disclosure": _current(c)["payload"]["disclosure"],
@@ -513,23 +550,32 @@ class Portfolio:
         return {"id": object_id, "revisions": item["history"], "confirmations": item.get("confirmations", []), "decisions": item.get("decisions", [])}
 
     def draft_document(self, draft_id: str) -> dict:
-        draft = self.store.read()[1]["drafts"][draft_id]
-        return {"blocks": [{"id": b["id"], "text": b["text"], "disclosure": b["disclosure"],
+        revision, state = self.store.read()
+        draft = state["drafts"][draft_id]
+        return {"workspace_revision": revision, "draft_id": draft_id, "blocks": [{"id": b["id"], "text": b["text"], "disclosure": b["disclosure"],
                             "claim_ids": [v["claim_id"] for v in b["bindings"]]} for b in _current(draft)["payload"]["blocks"]]}
 
     def edit_draft(self, draft_id: str, document: dict, expected_revision: int) -> None:
         if not isinstance(document, dict) or not isinstance(document.get("blocks"), list) or not document["blocks"]:
             raise ValueError("Draft requires at least one block")
+        if (document.get("draft_id") != draft_id or type(document.get("workspace_revision")) is not int
+                or document["workspace_revision"] != expected_revision):
+            raise ValueError("Reload the current document for this draft before editing")
         def action(state):
             draft = state["drafts"][draft_id]
             blocks = []
+            existing = {b["id"] for b in _current(draft)["payload"]["blocks"]}
             for block in document["blocks"]:
+                if not isinstance(block, dict):
+                    raise ValueError("Each block must be an object")
+                if "id" in block and (not isinstance(block["id"], str) or block["id"] not in existing):
+                    raise ValueError("Use an existing block ID or omit the ID for a new block")
                 claim_ids = block.get("claim_ids", [])
                 if not isinstance(claim_ids, list) or not claim_ids or not all(isinstance(c, str) for c in claim_ids):
                     raise ValueError("Each block needs claim IDs")
                 bindings = []
                 for key in dict.fromkeys(claim_ids):
-                    if key not in state["claims"] or state["claims"][key]["project_id"] != draft["project_id"]:
+                    if key not in state["claims"] or state["claims"][key]["project_id"] != draft["project_id"] or state["claims"][key].get("rejected"):
                         raise ValueError("Block claims must belong to this project")
                     bindings.append({"claim_id": key, "claim_revision": _current(state["claims"][key])["id"]})
                 blocks.append({"id": block.get("id") or identifier("b"), "text": _text(block.get("text"), "Block text"),
@@ -538,6 +584,32 @@ class Portfolio:
                 raise ValueError("Duplicate block IDs")
             _append(draft, {"blocks": blocks}, "dr")
         self.store.change(expected_revision, action)
+
+    def draft_preview(self, draft_id: str) -> dict:
+        revision, state = self.store.read()
+        draft = state['drafts'][draft_id]
+        project = state['projects'][draft['project_id']]
+        blocks = []
+        for block in _current(draft)['payload']['blocks']:
+            claims = []
+            for binding in block['bindings']:
+                claim = state['claims'][binding['claim_id']]
+                bound = next(c for c in claim['history'] if c['id'] == binding['claim_revision'])
+                payload = bound['payload']
+                claims.append({'id': claim['id'], 'revision': bound['id'],
+                    'current_revision': _current(claim)['id'], 'state': _claim_state(state, claim),
+                    'changed': bound['id'] != _current(claim)['id'],
+                    'materials': {k: payload[k] for k in ('problem', 'action', 'result', 'role', 'statement')},
+                    'evidence': [dict(id=key, revision=_current(state['evidence'][key])['id'],
+                        url=state['evidence'][key]['locator'], visibility=state['evidence'][key]['visibility'],
+                        disclosure=state['evidence'][key]['disclosure'], observation=state['evidence'][key]['observation'])
+                        for key in payload['evidence_ids']]})
+            blocks.append(dict(block, claims=claims, needs_review=any(c['changed'] or c['state'] != 'confirmed' for c in claims)
+                or not draft.get('confirmation') or draft['confirmation'].get('blocks', {}).get(block['id']) != _block_stamp(state, block)))
+        previous = draft['history'][-2]['payload']['blocks'] if len(draft['history']) > 1 else []
+        return {'workspace_revision': revision, 'draft_id': draft_id, 'draft_revision': _current(draft)['id'],
+            'generated_at': now(), 'project': _project_name(project), 'description': project.get('description', ''),
+            'blocks': blocks, 'previous_blocks': previous, 'status': 'local_review_copy'}
 
     def draft_review(self, draft_id: str) -> dict:
         revision, state = self.store.read()
@@ -569,7 +641,7 @@ class Portfolio:
     def _prepare(state: dict, draft_id: str, excluded: tuple[str, ...] = ()) -> ExportPlan:
         draft = state["drafts"][draft_id]
         project = state["projects"][draft["project_id"]]
-        if project["disclosure"] != "public" or project["visibility"] not in {"public", "manual"}:
+        if not project["selected"] or project["disclosure"] != "public" or project["visibility"] not in {"public", "manual"}:
             raise ValueError("Project is not cleared for public disclosure")
         if not draft.get("confirmation") or draft["confirmation"].get("project") != _project_stamp(project):
             raise ValueError("Draft or project heading needs review")
@@ -585,6 +657,8 @@ class Portfolio:
         for block in blocks:
             if draft["confirmation"].get("blocks", {}).get(block["id"]) != _block_stamp(state, block):
                 raise ValueError(f"Block {block['id']} needs review")
+            if not _check_block_measurements(state, block):
+                raise ValueError(f"Block {block['id']} needs matching measurement evidence")
             if block["disclosure"] != "public":
                 raise ValueError(f"Block {block['id']} is not public")
             scope = "개인 기여"
@@ -604,6 +678,8 @@ class Portfolio:
                     seen_claims.add(claim["id"])
                 for key in payload["evidence_ids"]:
                     e = state["evidence"][key]
+                    if e["availability"] != "available" or not e["last_observed_at"] or e.get("last_attempt", {}).get("outcome") == "failed":
+                        raise ValueError(f"Block {block['id']} depends on unavailable or unverified evidence")
                     if e["disclosure"] != "public" or e["visibility"] not in {"public", "manual"}:
                         raise ValueError(f"Block {block['id']} depends on nonpublic evidence")
                     block_evidence.append(_current(e)["id"])

@@ -10,10 +10,10 @@ from acta.collection_export import CollectionExport
 
 _NODE = """query($id: ID!) { node(id: $id) {
   id
-  ... on Repository { nameWithOwner url isPrivate description primaryLanguage { name } }
-  ... on PullRequest { title body state url mergedAt closedAt repository { id nameWithOwner isPrivate } }
-  ... on Issue { title body state url closedAt repository { id nameWithOwner isPrivate } }
-  ... on PullRequestReview { body state createdAt pullRequest { title url repository { id nameWithOwner isPrivate } } }
+  ... on Repository { nameWithOwner url isPrivate visibility description primaryLanguage { name } }
+  ... on PullRequest { title body state url mergedAt closedAt repository { id nameWithOwner isPrivate visibility } }
+  ... on Issue { title body state url closedAt repository { id nameWithOwner isPrivate visibility } }
+  ... on PullRequestReview { body state createdAt pullRequest { title url repository { id nameWithOwner isPrivate visibility } } }
 } }"""
 
 
@@ -41,7 +41,7 @@ def probe(evidence: dict, client: GitHubClient) -> tuple[dict, dict | None]:
                 raise ValueError("Selected evidence has no supported GitHub locator")
             owner, name, route, number = match.groups()
             repo = client.rest(f"/repos/{owner}/{name}")
-            repository = {"id": repo.get("node_id"), "nameWithOwner": repo["full_name"], "isPrivate": repo["private"], "description": repo.get("description")}
+            repository = {"id": repo.get("node_id"), "nameWithOwner": repo["full_name"], "isPrivate": repo["private"], "visibility": repo.get("visibility"), "description": repo.get("description")}
             if kind == "project":
                 item = exporter.project(repository, observed=True)
             elif kind == "commit" and route == "commit":

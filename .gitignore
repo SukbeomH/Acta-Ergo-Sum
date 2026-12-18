@@ -40,5 +40,10 @@ uv.lock
 # Local portfolio workspace and derived exports
 /portfolio/
 /portfolio_exports/
+/selected_data/
+/private_data/
+/selected.diff
+/edit.json
+/review.md
 *.sqlite3
 *.sqlite3-journal

@@ -14,6 +14,16 @@ def timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def repository_visibility(repo: dict) -> str:
+    """Only a public repository may supply public evidence. Internal is restricted."""
+    value = repo.get("visibility")
+    if repo.get("isPrivate") is True or str(value).upper() in {"PRIVATE", "INTERNAL"}:
+        return "private"
+    if value is not None:
+        return "public" if str(value).upper() == "PUBLIC" else "unknown"
+    return "public" if repo.get("isPrivate") is False else "unknown"
+
+
 class CollectionExport:
     def __init__(self, previous: Path | None = None):
         self.resources: dict[str, dict] = {}
@@ -37,9 +47,12 @@ class CollectionExport:
     def _put(self, item: dict, observed: bool) -> dict:
         old = self.resources.get(item["key"]) or self._find(item["aliases"])
         if old:
+            if old["key"] != item["key"] and not old["provisional"] and not item["provisional"]:
+                raise ValueError("Conflicting collection native IDs")
+            if not observed:
+                # Cached metadata must not migrate or remove a provisional record.
+                return old
             if old["key"] != item["key"]:
-                if not old["provisional"] and not item["provisional"]:
-                    raise ValueError("Conflicting collection native IDs")
                 if item["provisional"]:
                     item["key"], item["provisional"] = old["key"], old["provisional"]
                 else:
@@ -53,9 +66,6 @@ class CollectionExport:
                     if item["kind"] == "project":
                         item["project_key"] = item["key"]
             item["aliases"] = sorted(set(item["aliases"] + old.get("aliases", [])) - {item["key"]})
-            if not observed:
-                return old
-            item["observed_at"] = timestamp()
         self.resources[item["key"]] = item
         for alias in item["aliases"]:
             self.alias_index[alias] = item["key"]
@@ -78,7 +88,9 @@ class CollectionExport:
             fields["description"] = repo.get("description") or ""
         if "primaryLanguage" in repo:
             fields["language"] = (repo.get("primaryLanguage") or {}).get("name", "")
-        visibility = "private" if repo.get("isPrivate") is True else "public" if repo.get("isPrivate") is False else old["visibility"] if old else "unknown"
+        visibility = repository_visibility(repo)
+        if old and not observed and visibility == "unknown":
+            visibility = old["visibility"]
         item = self._put({"key": key, "project_key": key, "kind": "project", "name": name, "locator": url,
                           "aliases": aliases, "provisional": not bool(native) if not old else old["provisional"] and not bool(native),
                           "visibility": visibility, "fields": fields, "observed_at": None}, observed)
@@ -110,8 +122,8 @@ class CollectionExport:
             if kind == "review":
                 fields.update(pr_title=row.get("pr_title", ""), date=row.get("date", ""))
         metadata = repo if kind == "commit" else repository
-        if observed and isinstance((metadata or {}).get("isPrivate"), bool):
-            project["visibility"] = "private" if metadata["isPrivate"] else "public"
+        if observed and metadata and ("isPrivate" in metadata or "visibility" in metadata):
+            project["visibility"] = repository_visibility(metadata)
             project["visibility_observed_at"] = timestamp()
         return self._put({"key": key, "project_key": project["key"], "kind": kind, "name": row.get("title") or row.get("message") or kind,
                           "locator": url, "aliases": [f"github:{kind}:{url}" + (f"@{row.get('date', '')}" if kind == "review" else "")],
@@ -153,7 +165,7 @@ class CollectionExport:
                 for row in history["nodes"]:
                     author = ((row.get("author") or {}).get("user") or {}).get("login", "")
                     if author.lower() == (self.subject or {}).get("login", "").lower():
-                        self.activity("commit", row, observed=True, repo={"id": repo.get("id"), "nameWithOwner": project["name"], "isPrivate": repo.get("isPrivate")})
+                        self.activity("commit", row, observed=True, repo={"id": repo.get("id"), "nameWithOwner": project["name"], "isPrivate": repo.get("isPrivate"), "visibility": repo.get("visibility")})
 
     def finish(self, base: Path, login: str, repos: list[dict], records: dict[str, list], coverage: dict) -> Snapshot:
         for repo in repos:

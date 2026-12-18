@@ -12,6 +12,7 @@ from typing import Any, Optional
 import typer
 
 from acta.client import GitHubClient, GitHubAPIError
+from acta.collection_export import repository_visibility
 from acta.writers import write_md
 from acta.storage import merge_records
 
@@ -41,7 +42,7 @@ query($login: String!, $after: String) {
         primaryLanguage { name }
         repositoryTopics(first: 20) { nodes { topic { name } } }
         isFork
-        isPrivate
+        isPrivate visibility
         stargazerCount
         forkCount
         defaultBranchRef { name }
@@ -56,7 +57,7 @@ query($owner: String!, $name: String!, $since: GitTimestamp!, $after: String) {
   repository(owner: $owner, name: $name) {
     id
     nameWithOwner
-    isPrivate
+    isPrivate visibility
     url
     defaultBranchRef {
       target {
@@ -99,7 +100,7 @@ query($login: String!, $after: String) {
         closedAt
         url
         body
-        repository { id nameWithOwner isPrivate }
+        repository { id nameWithOwner isPrivate visibility }
         reviews(first: 20) {
           nodes {
             state
@@ -221,7 +222,7 @@ def extract_repositories(
             "languages": languages,
             "topics": topics,
             "is_fork": repo["isFork"],
-            "is_private": repo["isPrivate"],
+            "is_private": repository_visibility(repo) != "public",
             "stars": repo["stargazerCount"],
             "forks": repo["forkCount"],
             "default_branch": branch.get("name", "main"),
@@ -272,7 +273,7 @@ query($login: String!, $after: String) {
         primaryLanguage { name }
         repositoryTopics(first: 20) { nodes { topic { name } } }
         isFork
-        isPrivate
+        isPrivate visibility
         stargazerCount
         forkCount
         defaultBranchRef { name }
@@ -334,7 +335,7 @@ def extract_contributed_repos(
             "languages": languages,
             "topics": topics,
             "is_fork": repo["isFork"],
-            "is_private": repo["isPrivate"],
+            "is_private": repository_visibility(repo) != "public",
             "stars": repo["stargazerCount"],
             "forks": repo["forkCount"],
             "default_branch": branch.get("name", "main"),
@@ -381,6 +382,7 @@ def extract_commits(
             continue
 
         cursor: Optional[str] = None
+        seen_cursors = set()
         while True:
             variables: dict[str, Any] = {
                 "owner": repository_name(repo, login).split("/", 1)[0],
@@ -394,7 +396,9 @@ def extract_commits(
             if not data:
                 raise GitHubAPIError("Missing commit history response")
 
-            default_ref = data.get("repository", {}).get("defaultBranchRef")
+            if not isinstance(data.get("repository"), dict):
+                raise GitHubAPIError("Repository unavailable during commit collection")
+            default_ref = data["repository"].get("defaultBranchRef")
             if not default_ref:
                 break
             history = default_ref["target"]["history"]
@@ -419,6 +423,9 @@ def extract_commits(
             if not history["pageInfo"]["hasNextPage"]:
                 break
             cursor = history["pageInfo"]["endCursor"]
+            if not cursor or cursor in seen_cursors:
+                raise GitHubAPIError("Commit pagination did not advance")
+            seen_cursors.add(cursor)
             time.sleep(client.rate_limit_delay)
 
         time.sleep(client.rate_limit_delay)
@@ -714,7 +721,7 @@ query($login: String!, $after: String) {
         closedAt
         url
         body
-        repository { id nameWithOwner isPrivate }
+        repository { id nameWithOwner isPrivate visibility }
         labels(first: 10) { nodes { name } }
         comments(first: 10) {
           nodes {
@@ -832,7 +839,7 @@ query($login: String!, $from: DateTime!, $to: DateTime!, $after: String) {
               title
               number
               url
-              repository { id nameWithOwner isPrivate }
+              repository { id nameWithOwner isPrivate visibility }
             }
           }
         }
@@ -1135,7 +1142,7 @@ query($login: String!) {
           stargazerCount
           forkCount
           repositoryTopics(first: 10) { nodes { topic { name } } }
-          isPrivate
+          isPrivate visibility
           homepageUrl
         }
       }

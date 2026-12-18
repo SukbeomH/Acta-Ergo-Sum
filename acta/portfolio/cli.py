@@ -175,7 +175,7 @@ def claim_review(ctx: typer.Context, claim_id: str, display_only: bool = typer.O
         return
     if approve is None and not typer.confirm("본문, 본인 역할, 수치 근거와 공개 범위를 확인했습니까?"):
         return
-    portfolio.confirm_claim(claim_id, view["revision"] if revision is None else revision, approve or view["digest"])
+    portfolio.confirm_claim(claim_id, view["revision"] if revision is None else revision, view["digest"] if approve is None else approve)
     typer.echo("Claim confirmed for the exact reviewed revision.")
 
 
@@ -188,17 +188,20 @@ def reject_claim(ctx: typer.Context, claim_id: str):
 
 @drafts.command("create")
 @safe
-def draft_create(ctx: typer.Context, project: str = typer.Option(..., "--project")):
+def draft_create(ctx: typer.Context, project: str = typer.Option(..., "--project"),
+                 unreviewed: bool = typer.Option(False, "--unreviewed"), claim: list[str] = typer.Option([], "--claim")):
     portfolio = opened(ctx)
-    typer.echo(portfolio.create_draft(project, portfolio.revision))
+    typer.echo(portfolio.create_draft(project, portfolio.revision, unreviewed=unreviewed, claim_ids=claim or None))
 
 
 @drafts.command("edit")
 @safe
 def draft_edit(ctx: typer.Context, draft_id: str, file: Path | None = typer.Option(None, "--file"), revision: int | None = typer.Option(None, "--revision")):
     portfolio = opened(ctx)
-    revision = portfolio.revision if revision is None else revision
-    save_edit(portfolio, portfolio.draft_document(draft_id), file, revision,
+    initial = portfolio.draft_document(draft_id)
+    if revision is None:
+        revision = initial["workspace_revision"]
+    save_edit(portfolio, initial, file, revision,
               lambda document, expected: portfolio.edit_draft(draft_id, document, expected))
 
 
@@ -213,7 +216,7 @@ def draft_review(ctx: typer.Context, draft_id: str, display_only: bool = typer.O
         return
     if approve is None and not typer.confirm("각 문장의 본문, 연결 주장과 공개 범위를 확인했습니까?"):
         return
-    portfolio.confirm_draft(draft_id, view["revision"] if revision is None else revision, approve or view["digest"])
+    portfolio.confirm_draft(draft_id, view["revision"] if revision is None else revision, view["digest"] if approve is None else approve)
     typer.echo("Draft confirmed for the exact reviewed text and references.")
 
 
@@ -283,3 +286,27 @@ def claim_history(ctx: typer.Context, claim_id: str):
 @safe
 def draft_history(ctx: typer.Context, draft_id: str):
     show(opened(ctx).history("drafts", draft_id))
+
+
+@drafts.command("document")
+@safe
+def draft_document(ctx: typer.Context, draft_id: str):
+    """Print editable JSON with its workspace revision."""
+    show(opened(ctx).draft_document(draft_id))
+
+
+@drafts.command("preview")
+@safe
+def draft_preview(ctx: typer.Context, draft_id: str, output: Path | None = typer.Option(None, "--output"),
+                  materials: bool = typer.Option(False, "--materials"), changes: bool = typer.Option(False, "--changes")):
+    """Read a local review copy without confirming or publishing it."""
+    from acta.portfolio.render import render_preview
+    view = opened(ctx).draft_preview(draft_id)
+    document = render_preview(view, materials=materials, changes=changes)
+    if output:
+        with output.open('x', encoding='utf-8') as stream:
+            output.chmod(0o600)
+            stream.write(document)
+        typer.echo(str(output.resolve()))
+    else:
+        typer.echo(document)
