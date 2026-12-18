@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from acta.client import GitHubAPIError, GitHubClient
-from . import candidates, semantics, sequences
+from . import candidates, discovery, gap_rules, gap_signals, semantics, sequences
 from .experience_analysis import infer_candidate
 from .workspace import Portfolio, _current
 
@@ -65,7 +65,7 @@ def scan(p: Portfolio, projects: list[str], limit: int, model: Path | None = Non
         raise ValueError("Cannot verify the active GitHub account") from None
     if not user or (state["subject"] or {}).get("key") != "github:" + user:
         raise ValueError("Collection and active GitHub account differ")
-    rows = []
+    rows, observations, extensions = [], {}, {}
     stats = Counter(projects=len(sources), scanned=0, failed=0, unmatched=0, rejected=0, truncated=0,
                     skipped=0, associated=0, association_failed=0, model_failed=0, empty_projects=0)
     for project, commits, pulls in sources:
@@ -88,11 +88,18 @@ def scan(p: Portfolio, projects: list[str], limit: int, model: Path | None = Non
                 continue
             files = data["files"]
             stats["scanned"] += 1
-            if len(files) == 100 or any(not f.get("patch") for f in files):
+            partial = len(files) == 100 or any(not f.get("patch") for f in files)
+            if partial:
                 stats["truncated"] += 1
             matches = [(m, "rules") for m in semantics.extract(files)]
             change = sequences.step(data, eid, [m for m, _ in matches])
-            if not matches and not model and not change:
+            info = gap_signals.inspect_changes(files) if not matches else {
+                "file_indices": [], "test_indices": [], "signals": []}
+            observations[eid] = dict(discovery.observe(info, change, partial),
+                                     project_id=project["id"], evidence_ids=[eid])
+            if not matches and info["file_indices"]:
+                extensions[eid] = gap_rules.extract(files)
+            if not matches and not model and not change and not extensions.get(eid):
                 stats["unmatched"] += 1
                 continue
             try:
@@ -102,6 +109,7 @@ def scan(p: Portfolio, projects: list[str], limit: int, model: Path | None = Non
                 pr = None
             if pr:
                 stats["associated"] += 1
+                observations[eid]["evidence_ids"].append(pr["id"])
             if change:
                 change["pr"] = pr["id"] if pr else None
                 changes.append(change)
@@ -133,7 +141,24 @@ def scan(p: Portfolio, projects: list[str], limit: int, model: Path | None = Non
                 rows.append(row)
     linked = {step["evidence_id"] for row in rows for step in row.get("steps", [])}
     singles = {row["evidence_ids"][0] for row in rows if "steps" not in row}
+    baseline = linked | singles
+    extra = set()
+    for eid, matches in extensions.items():
+        if eid in baseline:
+            continue
+        info = observations[eid]
+        for match in matches:
+            row = dict(match, origin="rules", project_id=info["project_id"], evidence_ids=info["evidence_ids"])
+            try:
+                candidates.validate_state(state, row)
+            except ValueError:
+                stats["rejected"] += 1
+            else:
+                rows.append(row)
+                extra.add(eid)
+    covered = baseline | extra
+    scan_data = discovery.snapshot(state, observations, baseline, covered)
     stats.update(sequences=sum("steps" in r for r in rows), linked_commits=len(linked),
-                 covered_commits=len(linked | singles))
-    stats["uncovered"] = stats["scanned"] - stats["covered_commits"]
-    return {**stats, "candidate_ids": candidates.save(p, rows, revision)}
+                 baseline=len(baseline), additional_commits=len(extra), covered_commits=len(covered),
+                 uncovered=stats["scanned"] - len(covered))
+    return {**stats, "candidate_ids": candidates.save(p, rows, revision, scan=scan_data)}

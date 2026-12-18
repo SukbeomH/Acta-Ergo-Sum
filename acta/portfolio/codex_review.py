@@ -42,7 +42,7 @@ def apply_review(p: Portfolio, data: dict) -> list[str]:
         if any(not isinstance(v, str) or len(v) > 400 or not re.search("[가-힣]", v) for v in edits.values()):
             raise ValueError("Use Korean plain text of up to 400 characters per field")
         original = item["row"]
-        if original["kind"] == "sequence" and "추정" in original["problem"] and "추정" not in edits["problem"]:
+        if "추정" in original["problem"] and "추정" not in edits["problem"]:
             raise ValueError("Keep inferred design intent marked as 추정 in the problem")
         rows.append(dict(original, **edits, kind="codex_" + original["kind"], origin="codex"))
     # save repeats the privacy and evidence checks under a revision guard.

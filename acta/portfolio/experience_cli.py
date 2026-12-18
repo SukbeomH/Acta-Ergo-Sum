@@ -7,7 +7,7 @@ import re
 import typer
 
 from . import experience
-from . import candidates
+from . import candidates, discovery
 from .cli import opened, safe, save_edit, show
 from .experience_formats import format_experiences
 
@@ -37,10 +37,30 @@ def suggestions(ctx: typer.Context, grouped: bool = typer.Option(False, "--group
 
 @app.command()
 @safe
-def codex(ctx: typer.Context, review: Path | None = typer.Option(None, "--apply", exists=True, dir_okay=False)):
+def gaps(ctx: typer.Context):
+    """Explain uncovered commits before the extra rules in the latest scan."""
+    show(discovery.report(opened(ctx), gaps=True))
+
+
+@app.command()
+@safe
+def coverage(ctx: typer.Context):
+    """Compare unique commit counts across discovery stages."""
+    show(discovery.report(opened(ctx)))
+
+
+@app.command()
+@safe
+def codex(ctx: typer.Context, discover: bool = typer.Option(False, "--discover"),
+          review: Path | None = typer.Option(None, "--apply", exists=True, dir_okay=False)):
     """Print a sanitized packet for this Codex session or import its reviewed JSON."""
     from . import codex_review
     p = opened(ctx)
+    if discover:
+        if review is not None:
+            raise ValueError("Use --discover separately from --apply")
+        show(discovery.packet(p))
+        return
     if review is None:
         show(codex_review.packet(p))
         return
@@ -48,7 +68,8 @@ def codex(ctx: typer.Context, review: Path | None = typer.Option(None, "--apply"
         data = json.loads(review.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         raise ValueError("Cannot read Codex review JSON") from None
-    show({"candidate_ids": codex_review.apply_review(p, data)})
+    apply = discovery.apply if isinstance(data, dict) and "discoveries" in data else codex_review.apply_review
+    show({"candidate_ids": apply(p, data)})
 
 
 @app.command()

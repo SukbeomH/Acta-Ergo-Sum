@@ -48,6 +48,13 @@ def validate_state(state: dict, row: dict) -> None:
         raise ValueError("Invalid analysis origin or category")
     sequence = kind in ("sequence", "codex_sequence")
     fields = _FIELDS | {"steps"} if sequence else _FIELDS
+    if kind == "codex_discovery":
+        fields = fields | {"citations"}
+        citations = row.get("citations")
+        if (not isinstance(citations, list) or not citations
+                or any(type(i) is not int or i < 0 for i in citations)
+                or len(set(citations)) != len(citations)):
+            raise ValueError("Invalid discovery citations")
     if row.keys() != fields:
         raise ValueError("Unexpected candidate fields")
     pid = row["project_id"]
@@ -88,15 +95,28 @@ def _stamp(state, row):
     return digest([_evidence_stamp(state["evidence"][key]) for key in row["evidence_ids"]])
 
 
-def save(p: Portfolio, rows: list[dict], revision: int) -> list[str]:
+def save(p: Portfolio, rows: list[dict], revision: int, *, scan=None) -> list[str]:
     """Replace only generated suggestions. Keep independently edited claims intact."""
     def action(state):
+        if scan is not None:
+            state["latest_scan"] = scan
         keys = []
         for row in rows:
             validate_state(state, row)
             commits = [step["evidence_id"] for step in row["steps"]] if "steps" in row else row["evidence_ids"][0]
             key = "cand_" + digest([commits, row["kind"]])[:32]
-            state.setdefault("candidates", {})[key] = {"row": row, "stamp": _stamp(state, row)}
+            item = {"row": row, "stamp": _stamp(state, row)}
+            if row["kind"] == "codex_discovery":
+                source = next((v for v in state.get("latest_scan", {}).get("pending", {}).values()
+                               if v["evidence_ids"] == row["evidence_ids"]), None)
+                if (not source or source["stamp"] != item["stamp"]
+                        or max(row["citations"]) >= len(source["signals"])):
+                    raise ValueError("Missing discovery evidence")
+                item["partial"] = source["partial"]
+                item["signals"] = [source["signals"][i] for i in row["citations"]]
+                if sorted({s["index"] for s in item["signals"]}) != row["file_indices"]:
+                    raise ValueError("Incorrect source indices")
+            state.setdefault("candidates", {})[key] = item
             if key not in keys:
                 keys.append(key)
         return keys
@@ -118,6 +138,7 @@ def _summary(state, key):
     row = item["row"]
     steps = row.get("steps", [row])
     return {"id": key, "state": "candidate", "origin": row["origin"],
+            **({"partial": item["partial"]} if "partial" in item else {}),
             **{k: row[k] for k in _TEXT}, "file_count": sum(len(step["file_indices"]) for step in steps),
             "test_count": sum(len(step["test_indices"]) for step in steps), "evidence_count": len(row["evidence_ids"])}
 
@@ -134,6 +155,8 @@ def details(p: Portfolio, key: str) -> dict:
     evidence = [{k: state["evidence"][eid][k] for k in ("id", "kind", "locator")}
                 for eid in row["evidence_ids"]]
     return {**_summary(state, key), "revision": revision, "evidence": evidence,
+            **({"citations": row["citations"], "signals": state["candidates"][key]["signals"]}
+               if "citations" in row else {}),
             **({"steps": row["steps"]} if "steps" in row else {}),
             **{k: row[k] for k in ("project_id", "kind", "evidence_ids", "file_indices", "test_indices")}}
 
